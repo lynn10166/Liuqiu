@@ -1,0 +1,756 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, addDoc, deleteDoc, doc, setDoc, updateDoc } from 'firebase/firestore';
+import { Map, Wallet, Plus, Trash2, Calendar, DollarSign, User, FileText, Loader2, Info, Edit2, Save, X, Clock, ExternalLink, RefreshCw, Train, Utensils, CreditCard, Check } from 'lucide-react';
+
+// --- Firebase 初始化 (全域) ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-trip-app-id';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('itinerary'); // 'itinerary' | 'expenses'
+  const [user, setUser] = useState(null);
+
+  // 行程表狀態
+  const [itineraryData, setItineraryData] = useState([]);
+  const [groupedItinerary, setGroupedItinerary] = useState({});
+  const [selectedDay, setSelectedDay] = useState('');
+  const [loadingItinerary, setLoadingItinerary] = useState(true);
+  const [syncingCSV, setSyncingCSV] = useState(false);
+  
+  // 編輯行程狀態
+  const [editingId, setEditingId] = useState(null);
+  const [editForm, setEditForm] = useState({});
+
+  // 記帳表狀態
+  const [expenses, setExpenses] = useState([]);
+  const [expenseDesc, setExpenseDesc] = useState('');
+  const [expenseAmount, setExpenseAmount] = useState('');
+  const [expensePayer, setExpensePayer] = useState('andy'); 
+  const [expensePaymentMethod, setExpensePaymentMethod] = useState('現金'); 
+  const [loadingExpenses, setLoadingExpenses] = useState(true);
+  
+  // 記帳編輯與刪除狀態
+  const [editingExpenseId, setEditingExpenseId] = useState(null);
+  const [expenseEditForm, setExpenseEditForm] = useState({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null); 
+
+  const csvUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRfJp7-5tzRQ6YLFoyVFQUn8tzMG7shaFwYQnZqujmHk9H_FPI2m8h8j9-nytJC9KgQPRMhdLwwMjCn/pub?output=csv';
+
+  // 1. Firebase 認證設定
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("認證錯誤", error);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // 解析 CSV 的輔助函式
+  const fetchAndParseCSV = async () => {
+    const response = await fetch(csvUrl);
+    if (!response.ok) throw new Error('Network response was not ok');
+    const text = await response.text();
+    
+    const rows = [];
+    let currentRow = [];
+    let currentVal = '';
+    let inQuotes = false;
+    
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (char === '"') {
+        if (inQuotes && text[i + 1] === '"') {
+          currentVal += '"';
+          i++; 
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (char === ',' && !inQuotes) {
+        currentRow.push(currentVal.trim());
+        currentVal = '';
+      } else if ((char === '\n' || char === '\r') && !inQuotes) {
+        if (char === '\r' && text[i + 1] === '\n') {
+        } else {
+          currentRow.push(currentVal.trim());
+          if (currentRow.some(val => val !== '')) rows.push(currentRow);
+          currentRow = [];
+          currentVal = '';
+        }
+      } else {
+        currentVal += char;
+      }
+    }
+    if (currentVal !== '' || currentRow.length > 0) {
+      currentRow.push(currentVal.trim());
+      if (currentRow.some(val => val !== '')) rows.push(currentRow);
+    }
+
+    if (rows.length < 2) return [];
+
+    const headers = rows[0].map(h => h.replace(/^\uFEFF/, '').trim());
+    const data = rows.slice(1).map((rowValues, rowIndex) => {
+      let obj = {};
+      headers.forEach((h, idx) => {
+        obj[h] = rowValues[idx] !== undefined ? rowValues[idx] : '';
+      });
+      return obj;
+    });
+    return data;
+  };
+
+  // 匯入 CSV 資料到 Firestore
+  const syncCSVToFirestore = async () => {
+    if (!user) return;
+    setSyncingCSV(true);
+    try {
+      const parsedData = await fetchAndParseCSV();
+      for (let i = 0; i < parsedData.length; i++) {
+        const row = parsedData[i];
+        const rawId = row.Id || `auto_${i}`; 
+        const safeId = String(rawId).replace(/[\/\\]/g, '_').substring(0, 50);
+        
+        const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', safeId);
+        await setDoc(docRef, row);
+      }
+    } catch (error) {
+      console.error("同步 CSV 失敗", error);
+      alert("同步 Google Sheets 失敗，請確認網址是否正確。");
+    } finally {
+      setSyncingCSV(false);
+    }
+  };
+
+  // 2. 載入資料 (Firestore即時同步)
+  useEffect(() => {
+    if (!user) return;
+
+    const itineraryRef = collection(db, 'artifacts', appId, 'public', 'data', 'itinerary');
+    const unsubItinerary = onSnapshot(itineraryRef, (snapshot) => {
+      if (snapshot.empty && !syncingCSV) {
+        syncCSVToFirestore();
+      } else {
+        const data = snapshot.docs.map(doc => ({ ...doc.data(), docId: doc.id }));
+        data.sort((a, b) => {
+          const idA = parseInt(a.Id) || 0;
+          const idB = parseInt(b.Id) || 0;
+          return idA - idB;
+        });
+
+        setItineraryData(data);
+
+        const grouped = data.reduce((acc, row) => {
+          const day = row.Day || '未分類';
+          if (!acc[day]) acc[day] = [];
+          acc[day].push(row);
+          return acc;
+        }, {});
+        
+        setGroupedItinerary(grouped);
+        
+        if (!selectedDay && Object.keys(grouped).length > 0) {
+          const sortedDays = Object.keys(grouped).sort();
+          setSelectedDay(sortedDays[0]);
+        }
+        setLoadingItinerary(false);
+      }
+    }, (error) => {
+      console.error("讀取行程資料失敗", error);
+      setLoadingItinerary(false);
+    });
+
+    const expensesRef = collection(db, 'artifacts', appId, 'public', 'data', 'expenses');
+    const unsubExpenses = onSnapshot(expensesRef, (snapshot) => {
+      const expData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      expData.sort((a, b) => b.timestamp - a.timestamp);
+      setExpenses(expData);
+      setLoadingExpenses(false);
+    }, (error) => {
+      console.error("讀取記帳資料失敗", error);
+      setLoadingExpenses(false);
+    });
+
+    return () => {
+      unsubItinerary();
+      unsubExpenses();
+    };
+  }, [user]);
+
+  // --- 行程編輯功能 ---
+  const handleEditClick = (item) => {
+    setEditingId(item.docId);
+    setEditForm({ ...item });
+  };
+
+  const handleCancelEdit = () => {
+    setEditingId(null);
+    setEditForm({});
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editingId) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', editingId);
+      const dataToSave = { ...editForm };
+      delete dataToSave.docId; 
+      
+      await updateDoc(docRef, dataToSave);
+      setEditingId(null);
+    } catch (error) {
+      console.error("更新行程失敗", error);
+    }
+  };
+
+  const handleEditChange = (field, value) => {
+    setEditForm(prev => ({ ...prev, [field]: value }));
+  };
+
+  // --- 記帳功能 ---
+  const handleAddExpense = async (e) => {
+    e.preventDefault();
+    if (!expenseDesc || !expenseAmount) return;
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'expenses'), {
+        description: expenseDesc,
+        amount: parseFloat(expenseAmount),
+        payer: expensePayer,
+        paymentMethod: expensePaymentMethod,
+        timestamp: Date.now(),
+        userId: user.uid
+      });
+      setExpenseDesc('');
+      setExpenseAmount('');
+      setExpensePayer('andy');
+      setExpensePaymentMethod('現金');
+    } catch (error) {
+      console.error("新增記帳失敗: ", error);
+    }
+  };
+
+  const handleDeleteExpense = async (id) => {
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id));
+      setConfirmDeleteId(null); 
+    } catch (error) {
+      console.error("刪除記帳失敗", error);
+    }
+  };
+
+  const handleEditExpenseClick = (exp) => {
+    setEditingExpenseId(exp.id);
+    setExpenseEditForm({ ...exp });
+    setConfirmDeleteId(null); 
+  };
+
+  const handleCancelEditExpense = () => {
+    setEditingExpenseId(null);
+    setExpenseEditForm({});
+  };
+
+  const handleSaveEditExpense = async () => {
+    if (!editingExpenseId) return;
+    try {
+      const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'expenses', editingExpenseId);
+      const dataToSave = { ...expenseEditForm };
+      delete dataToSave.id; 
+      
+      if (dataToSave.amount) {
+        dataToSave.amount = parseFloat(dataToSave.amount);
+      }
+      
+      await updateDoc(docRef, dataToSave);
+      setEditingExpenseId(null);
+    } catch (error) {
+      console.error("更新記帳失敗", error);
+    }
+  };
+
+  const totalExpense = expenses.reduce((sum, exp) => sum + (exp.amount || 0), 0);
+
+  // --- 畫面元件 ---
+
+  const renderItinerary = () => {
+    if (loadingItinerary || syncingCSV) {
+      return (
+        <div className="flex flex-col items-center justify-center h-64 text-slate-400">
+          <Loader2 className="w-8 h-8 animate-spin mb-4 text-cyan-500" />
+          <p className="font-bold">{syncingCSV ? '正在潛入海底同步資料... 🤿' : '載入行程中... 🌊'}</p>
+        </div>
+      );
+    }
+
+    // 排序天數：確保「備案」排在最後面，其他的照字母或數字排
+    const days = Object.keys(groupedItinerary).sort((a, b) => {
+      if (a.includes('備案')) return 1;
+      if (b.includes('備案')) return -1;
+      return a.localeCompare(b);
+    });
+
+    if (days.length === 0) {
+      return (
+        <div className="p-8 text-center text-slate-500 flex flex-col items-center">
+          <span className="text-6xl mb-4">🏝️</span>
+          <p className="mb-4 font-bold">目前還沒有行程資料唷！</p>
+          <button 
+            onClick={syncCSVToFirestore}
+            className="px-4 py-2 bg-cyan-500 text-white rounded-xl shadow-sm flex items-center hover:bg-cyan-600 transition-colors"
+          >
+            <RefreshCw className="w-4 h-4 mr-2" /> 嘗試從 Google Sheets 重新載入
+          </button>
+        </div>
+      );
+    }
+
+    // 取得當前選定天數的所有行程
+    const currentItems = groupedItinerary[selectedDay] || [];
+    // 抓取該天數第一筆有日期的資料作為頂部日期
+    const displayDate = currentItems.find(item => item.date)?.date;
+
+    return (
+      <div className="flex flex-col h-full animate-in fade-in duration-300">
+        {/* 天數切換 Tab (海洋藍) - 修正被切到的問題並固定右側按鈕 */}
+        <div className="bg-white/80 backdrop-blur-md sticky top-0 z-10 border-b border-sky-100 shadow-sm flex items-center justify-between px-2 py-1">
+          <div className="flex-1 overflow-x-auto no-scrollbar">
+            <div className="flex space-x-3 px-2 py-3">
+              {days.map(day => (
+                <button
+                  key={day}
+                  onClick={() => setSelectedDay(day)}
+                  className={`shrink-0 px-5 py-2.5 rounded-full text-sm font-black transition-all ${
+                    selectedDay === day 
+                    ? 'bg-cyan-500 text-white shadow-md shadow-cyan-200 scale-105' 
+                    : 'bg-sky-50 text-cyan-700 hover:bg-cyan-100'
+                  }`}
+                >
+                  {day}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="pl-2 pr-1 border-l border-sky-100 flex-shrink-0">
+            <button 
+              onClick={syncCSVToFirestore}
+              className="p-2.5 text-cyan-400 hover:text-cyan-600 bg-sky-50 rounded-full hover:bg-cyan-100 transition-colors"
+              title="重新同步 🔄"
+            >
+              <RefreshCw className="w-5 h-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* 頂部日期獨立顯示 */}
+        {displayDate && (
+          <div className="flex justify-center mt-5 mb-1">
+            <span className="bg-cyan-50 text-cyan-700 px-5 py-1.5 rounded-full text-sm font-black shadow-sm border border-cyan-100 flex items-center">
+              📅 {displayDate}
+            </span>
+          </div>
+        )}
+
+        {/* 行程列表 */}
+        <div className="p-4 space-y-4 pb-24">
+          {currentItems.map((item) => {
+            const isEditing = editingId === item.docId;
+
+            if (isEditing) {
+              // --- 編輯模式 UI ---
+              return (
+                <div key={item.docId} className="bg-white rounded-3xl p-5 shadow-lg shadow-cyan-100/50 border-2 border-cyan-400 relative">
+                  <div className="flex justify-between items-center mb-4 pb-2 border-b border-sky-50">
+                    <span className="font-black text-cyan-600 flex items-center">✏️ 編輯行程</span>
+                    <div className="flex space-x-2">
+                      <button onClick={handleCancelEdit} className="p-2 text-slate-400 hover:bg-slate-100 rounded-xl transition-colors">
+                        <X className="w-5 h-5" />
+                      </button>
+                      <button onClick={handleSaveEdit} className="p-2 text-white bg-cyan-500 hover:bg-cyan-600 rounded-xl shadow-sm transition-colors">
+                        <Save className="w-5 h-5" />
+                      </button>
+                    </div>
+                  </div>
+                  
+                  <div className="grid grid-cols-2 gap-3 text-sm font-bold text-slate-600">
+                    <div className="col-span-2">
+                      <label className="block text-xs text-cyan-500 mb-1">標題 (title)</label>
+                      <input type="text" value={editForm.title || ''} onChange={(e) => handleEditChange('title', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-cyan-500 mb-1">時間 (time)</label>
+                      <input type="text" value={editForm.time || ''} onChange={(e) => handleEditChange('time', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-cyan-500 mb-1">日期 (date)</label>
+                      <input type="text" value={editForm.date || ''} onChange={(e) => handleEditChange('date', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-xs text-cyan-500 mb-1">營業時間 (opening hours)</label>
+                      <input type="text" value={editForm['opening hours'] || ''} onChange={(e) => handleEditChange('opening hours', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-cyan-500 mb-1">交通 (transport)</label>
+                      <input type="text" value={editForm.transport || ''} onChange={(e) => handleEditChange('transport', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-cyan-500 mb-1">花費 (cost)</label>
+                      <input type="text" value={editForm.cost || ''} onChange={(e) => handleEditChange('cost', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-xs text-cyan-500 mb-1">食物 (food)</label>
+                      <input type="text" value={editForm.food || ''} onChange={(e) => handleEditChange('food', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-xs text-cyan-500 mb-1">網址 (link)</label>
+                      <input type="text" value={editForm.link || ''} onChange={(e) => handleEditChange('link', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" />
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-xs text-cyan-500 mb-1">備註 (note)</label>
+                      <textarea value={editForm.note || ''} onChange={(e) => handleEditChange('note', e.target.value)} className="w-full p-2.5 bg-sky-50 border-none rounded-xl focus:ring-2 focus:ring-cyan-400 outline-none" rows="2" />
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            // --- 檢視模式 UI ---
+            return (
+              <div key={item.docId} className="bg-white rounded-3xl p-0 shadow-md shadow-sky-100/50 border border-sky-100 relative overflow-hidden group">
+                {/* 側邊裝飾條 */}
+                <div className="absolute top-0 left-0 w-2 h-full bg-gradient-to-b from-cyan-400 to-sky-300"></div>
+                
+                <div className="p-5 pl-6">
+                  <div className="flex justify-between items-start mb-2">
+                    <div className="flex flex-col">
+                      {item.time && (
+                        <div className="flex items-center text-cyan-600 font-black text-sm mb-1">
+                          🕒 {item.time}
+                        </div>
+                      )}
+                      <h3 className="text-xl font-black text-slate-800 leading-snug">{item.title || '未命名行程'}</h3>
+                    </div>
+                    <button 
+                      onClick={() => handleEditClick(item)}
+                      className="p-2.5 text-slate-300 hover:text-cyan-600 bg-slate-50 hover:bg-cyan-50 rounded-xl transition-colors"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="mt-4 space-y-2 text-sm font-bold">
+                    {/* Tags 區域 */}
+                    <div className="flex flex-wrap gap-2 mb-3">
+                      {item.transport && (
+                        <span className="inline-flex items-center px-2.5 py-1 bg-sky-50 text-sky-600 rounded-lg text-xs font-black border border-sky-100">
+                          🛵 {item.transport}
+                        </span>
+                      )}
+                      {item.food && (
+                        <span className="inline-flex items-center px-2.5 py-1 bg-orange-50 text-orange-600 rounded-lg text-xs font-black border border-orange-100">
+                          🍧 {item.food}
+                        </span>
+                      )}
+                      {item.cost && (
+                        <span className="inline-flex items-center px-2.5 py-1 bg-emerald-50 text-emerald-600 rounded-lg text-xs font-black border border-emerald-100">
+                          💸 {item.cost}
+                        </span>
+                      )}
+                    </div>
+
+                    {item['opening hours'] && (
+                      <div className="flex items-start text-slate-600 bg-slate-50 p-2.5 rounded-xl mt-2">
+                        <span className="text-xs font-black text-slate-400 w-16 shrink-0 mt-0.5">營業時間</span>
+                        <span>{item['opening hours']}</span>
+                      </div>
+                    )}
+                    
+                    {item.note && (
+                      <div className="flex items-start text-slate-600 bg-yellow-50/50 p-2.5 rounded-xl mt-2 border border-yellow-100/50">
+                        <span className="text-xs font-black text-yellow-600 w-12 shrink-0 mt-0.5">📝 備註</span>
+                        <span className="whitespace-pre-wrap">{item.note}</span>
+                      </div>
+                    )}
+
+                    {item.link && (
+                      <div className="mt-3 pt-3 border-t border-sky-50">
+                        <a href={item.link.startsWith('http') ? item.link : `https://${item.link}`} target="_blank" rel="noopener noreferrer" className="inline-flex items-center text-cyan-600 hover:text-cyan-700 text-sm font-black">
+                          🔗 查看相關連結
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const renderExpenses = () => {
+    return (
+      <div className="flex flex-col h-full animate-in fade-in duration-300 p-4 pb-24">
+        {/* 總計卡片 (海龜綠) */}
+        <div className="bg-gradient-to-br from-emerald-400 to-teal-500 rounded-[2rem] p-6 text-white shadow-xl shadow-emerald-200/50 mb-6 relative overflow-hidden">
+          {/* 海龜/泡泡裝飾背景 */}
+          <div className="absolute top-0 right-0 -mt-8 -mr-8 w-32 h-32 bg-white opacity-20 rounded-full blur-2xl"></div>
+          <div className="absolute bottom-2 right-4 text-6xl opacity-20 transform -rotate-12">🐢</div>
+          
+          <div className="relative z-10">
+            <p className="text-emerald-50 font-bold text-sm mb-1 flex items-center">
+              🪙 團隊共同花費
+            </p>
+            <div className="flex items-baseline space-x-1 mt-1">
+              <span className="text-2xl font-black">NT$</span>
+              <span className="text-5xl font-black tracking-tight">
+                {totalExpense.toLocaleString()}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 新增記帳表單 */}
+        <form onSubmit={handleAddExpense} className="bg-white rounded-[2rem] p-5 shadow-lg shadow-emerald-100/30 border border-emerald-50 mb-6 font-bold">
+          <h3 className="text-sm font-black text-slate-800 mb-4 flex items-center">
+            🧾 新增一筆花費
+          </h3>
+          <div className="space-y-3">
+            <div className="flex space-x-3">
+              <div className="flex-1 relative">
+                <FileText className="absolute left-3.5 top-3.5 w-4 h-4 text-emerald-400" />
+                <input type="text" placeholder="項目 (例: 浮潛)" value={expenseDesc} onChange={(e) => setExpenseDesc(e.target.value)} className="w-full pl-10 pr-3 py-3 bg-emerald-50/50 border-none rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm" required />
+              </div>
+              <div className="w-1/3 relative">
+                <DollarSign className="absolute left-3.5 top-3.5 w-4 h-4 text-emerald-400" />
+                <input type="number" placeholder="金額" value={expenseAmount} onChange={(e) => setExpenseAmount(e.target.value)} className="w-full pl-10 pr-3 py-3 bg-emerald-50/50 border-none rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm" required />
+              </div>
+            </div>
+            {/* 下拉選單區域 */}
+            <div className="flex space-x-3">
+              <div className="flex-1 relative">
+                <span className="absolute left-3 top-3 text-sm">👤</span>
+                <select 
+                  value={expensePayer} 
+                  onChange={(e) => setExpensePayer(e.target.value)} 
+                  className="w-full pl-9 pr-3 py-3 bg-emerald-50/50 border-none rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm appearance-none font-bold text-slate-700"
+                >
+                  <option value="andy">andy</option>
+                  <option value="lynn">lynn</option>
+                  <option value="公費">公費</option>
+                </select>
+              </div>
+              <div className="flex-1 relative">
+                <span className="absolute left-3 top-3 text-sm">💳</span>
+                <select 
+                  value={expensePaymentMethod} 
+                  onChange={(e) => setExpensePaymentMethod(e.target.value)} 
+                  className="w-full pl-9 pr-3 py-3 bg-emerald-50/50 border-none rounded-2xl focus:outline-none focus:ring-2 focus:ring-emerald-400 text-sm appearance-none font-bold text-slate-700"
+                >
+                  <option value="現金">現金</option>
+                  <option value="刷卡">刷卡</option>
+                  <option value="行動支付">行動支付</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" className="w-full bg-emerald-500 hover:bg-emerald-600 text-white font-black py-3.5 rounded-2xl shadow-md shadow-emerald-200 transition-colors flex items-center justify-center text-sm mt-2">
+              <Plus className="w-5 h-5 mr-1" /> 儲存這筆紀錄
+            </button>
+          </div>
+        </form>
+
+        {/* 記帳列表 */}
+        <div className="space-y-3">
+          <h3 className="text-sm font-black text-emerald-600 mb-3 px-2 flex items-center">📋 歷史紀錄</h3>
+          {loadingExpenses ? (
+            <div className="flex justify-center p-4"><Loader2 className="w-6 h-6 animate-spin text-emerald-300" /></div>
+          ) : expenses.length === 0 ? (
+            <div className="text-center p-8 text-emerald-600/50 bg-emerald-50/50 rounded-3xl border-2 border-dashed border-emerald-100 font-bold">
+              <span className="text-4xl block mb-2">🏖️</span>
+              還沒有花費紀錄，準備大玩特玩吧！
+            </div>
+          ) : (
+            expenses.map(exp => {
+              const isEditing = editingExpenseId === exp.id;
+              const isConfirmingDelete = confirmDeleteId === exp.id;
+
+              if (isEditing) {
+                return (
+                  <div key={exp.id} className="bg-white p-5 rounded-3xl shadow-lg shadow-emerald-100/50 border-2 border-emerald-400 relative font-bold">
+                    <div className="flex justify-between items-center mb-4 pb-2 border-b border-emerald-50">
+                      <span className="font-black text-emerald-600">✏️ 編輯花費</span>
+                      <div className="flex space-x-2">
+                        <button onClick={handleCancelEditExpense} className="p-2 text-slate-400 hover:bg-slate-100 rounded-xl"><X className="w-5 h-5" /></button>
+                        <button onClick={handleSaveEditExpense} className="p-2 text-white bg-emerald-500 hover:bg-emerald-600 rounded-xl shadow-sm"><Save className="w-5 h-5" /></button>
+                      </div>
+                    </div>
+                    <div className="space-y-3 text-sm">
+                      <div className="flex space-x-3">
+                        <div className="flex-1">
+                          <label className="block text-xs text-emerald-600 mb-1">項目</label>
+                          <input type="text" value={expenseEditForm.description || ''} onChange={(e) => setExpenseEditForm({...expenseEditForm, description: e.target.value})} className="w-full p-2.5 bg-emerald-50/50 border-none rounded-xl focus:ring-2 focus:ring-emerald-400 outline-none" />
+                        </div>
+                        <div className="w-1/3">
+                          <label className="block text-xs text-emerald-600 mb-1">金額</label>
+                          <input type="number" value={expenseEditForm.amount || ''} onChange={(e) => setExpenseEditForm({...expenseEditForm, amount: e.target.value})} className="w-full p-2.5 bg-emerald-50/50 border-none rounded-xl focus:ring-2 focus:ring-emerald-400 outline-none" />
+                        </div>
+                      </div>
+                      <div className="flex space-x-3">
+                        <div className="flex-1">
+                          <label className="block text-xs text-emerald-600 mb-1">付款人</label>
+                          <select value={expenseEditForm.payer || 'andy'} onChange={(e) => setExpenseEditForm({...expenseEditForm, payer: e.target.value})} className="w-full p-2.5 bg-emerald-50/50 border-none rounded-xl focus:ring-2 focus:ring-emerald-400 outline-none appearance-none">
+                            <option value="andy">andy</option>
+                            <option value="lynn">lynn</option>
+                            <option value="公費">公費</option>
+                          </select>
+                        </div>
+                        <div className="flex-1">
+                          <label className="block text-xs text-emerald-600 mb-1">付款方式</label>
+                          <select value={expenseEditForm.paymentMethod || '現金'} onChange={(e) => setExpenseEditForm({...expenseEditForm, paymentMethod: e.target.value})} className="w-full p-2.5 bg-emerald-50/50 border-none rounded-xl focus:ring-2 focus:ring-emerald-400 outline-none appearance-none">
+                            <option value="現金">現金</option>
+                            <option value="刷卡">刷卡</option>
+                            <option value="行動支付">行動支付</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div key={exp.id} className="bg-white p-4 rounded-3xl shadow-sm border border-emerald-50 flex items-center justify-between group transition-all">
+                  {isConfirmingDelete ? (
+                    <div className="w-full flex items-center justify-between animate-in fade-in py-2">
+                      <span className="text-red-500 font-black text-sm">⚠️ 確定刪除這筆紀錄？</span>
+                      <div className="flex space-x-2">
+                        <button onClick={() => setConfirmDeleteId(null)} className="px-4 py-2 bg-slate-100 text-slate-600 rounded-xl text-sm font-black hover:bg-slate-200 transition-colors">取消</button>
+                        <button onClick={() => handleDeleteExpense(exp.id)} className="px-4 py-2 bg-red-500 text-white rounded-xl text-sm font-black hover:bg-red-600 flex items-center transition-colors">
+                          <Check className="w-4 h-4 mr-1"/>確定
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center space-x-4">
+                        <div className="bg-emerald-100/50 p-3 rounded-2xl text-xl">
+                          💸
+                        </div>
+                        <div>
+                          <p className="text-slate-800 font-black text-base">{exp.description}</p>
+                          <div className="flex items-center text-xs text-slate-500 mt-1.5 space-x-2 font-bold">
+                            <span className="flex items-center bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-lg border border-emerald-100">👤 {exp.payer}</span>
+                            {exp.paymentMethod && (
+                              <span className="flex items-center bg-slate-50 text-slate-600 px-2 py-0.5 rounded-lg border border-slate-100">💳 {exp.paymentMethod}</span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-col items-end space-y-2">
+                        <span className="font-black text-lg text-slate-800 tracking-tight">${exp.amount.toLocaleString()}</span>
+                        <div className="flex items-center space-x-1">
+                          <button onClick={() => handleEditExpenseClick(exp)} className="p-2 text-slate-300 hover:text-emerald-500 hover:bg-emerald-50 rounded-xl transition-colors"><Edit2 className="w-4 h-4" /></button>
+                          <button onClick={() => setConfirmDeleteId(exp.id)} className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 rounded-xl transition-colors"><Trash2 className="w-4 h-4" /></button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-sky-50/50 font-custom text-slate-800 sm:py-8">
+      {/* 注入 Google Font (Fredoka & Zen Maru Gothic) 以符合超級可愛的圓潤主題 */}
+      <style dangerouslySetInnerHTML={{__html: `
+        @import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Zen+Maru+Gothic:wght@500;700;900&family=Noto+Sans+TC:wght@500;700;900&display=swap');
+        .font-custom {
+          font-family: 'Fredoka', 'Zen Maru Gothic', 'Noto Sans TC', sans-serif;
+        }
+        @keyframes bounce-short {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-4px); }
+        }
+        .animate-bounce-short {
+          animation: bounce-short 0.5s ease-in-out;
+        }
+        /* 隱藏捲軸但保留橫向滑動功能 */
+        .no-scrollbar::-webkit-scrollbar {
+          display: none;
+        }
+        .no-scrollbar {
+          -ms-overflow-style: none;
+          scrollbar-width: none;
+        }
+        .pb-safe {
+          padding-bottom: env(safe-area-inset-bottom);
+        }
+      `}} />
+
+      <div className="max-w-md mx-auto h-[100dvh] sm:h-[850px] bg-sky-50 sm:bg-white sm:shadow-2xl sm:rounded-[3rem] sm:border-[8px] sm:border-slate-800 relative overflow-hidden flex flex-col">
+        
+        {/* Header - 加入漸層海洋背景 */}
+        <header className="bg-white/90 backdrop-blur-md px-6 pt-12 pb-5 shadow-sm z-20 sticky top-0 border-b border-sky-100">
+          <div className="flex items-center justify-between">
+            <div>
+              <h1 className="text-2xl font-black text-slate-800 tracking-tight flex items-center">
+                🐢 旅程小幫手 🌊
+              </h1>
+              <p className="text-xs text-slate-500 font-bold mt-1.5">
+                {activeTab === 'itinerary' ? '探索小琉球的每一天 🤿' : '輕鬆管理旅行共同花費 💰'}
+              </p>
+            </div>
+            <div className={`p-3 rounded-2xl shadow-sm ${activeTab === 'itinerary' ? 'bg-cyan-100 text-cyan-600' : 'bg-emerald-100 text-emerald-600'}`}>
+              {activeTab === 'itinerary' ? <Map className="w-6 h-6" /> : <Wallet className="w-6 h-6" />}
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-y-auto bg-gradient-to-b from-sky-50/50 to-white relative scroll-smooth">
+          {activeTab === 'itinerary' ? renderItinerary() : renderExpenses()}
+        </main>
+
+        <nav className="absolute bottom-0 left-0 w-full bg-white/95 backdrop-blur-md border-t border-sky-100 pb-safe sm:pb-0 z-20 shadow-[0_-10px_40px_rgba(0,0,0,0.05)]">
+          <div className="flex px-2 py-2">
+            <button
+              onClick={() => setActiveTab('itinerary')}
+              className={`flex-1 flex flex-col items-center justify-center py-3 rounded-2xl transition-all duration-300 ${activeTab === 'itinerary' ? 'text-cyan-600 font-black' : 'text-slate-400 hover:bg-sky-50 font-bold'}`}
+            >
+              <div className={`relative ${activeTab === 'itinerary' ? 'bg-cyan-100 p-2 rounded-xl mb-1' : 'mb-1'}`}>
+                <Calendar className={`w-6 h-6 ${activeTab === 'itinerary' ? 'animate-bounce-short' : ''}`} />
+              </div>
+              <span className="text-xs">🏝️ 行程表</span>
+            </button>
+            <button
+              onClick={() => setActiveTab('expenses')}
+              className={`flex-1 flex flex-col items-center justify-center py-3 rounded-2xl transition-all duration-300 ${activeTab === 'expenses' ? 'text-emerald-600 font-black' : 'text-slate-400 hover:bg-emerald-50 font-bold'}`}
+            >
+              <div className={`relative ${activeTab === 'expenses' ? 'bg-emerald-100 p-2 rounded-xl mb-1' : 'mb-1'}`}>
+                <DollarSign className={`w-6 h-6 ${activeTab === 'expenses' ? 'animate-bounce-short' : ''}`} />
+              </div>
+              <span className="text-xs">🧾 記帳表</span>
+            </button>
+          </div>
+        </nav>
+      </div>
+    </div>
+  );
+}
