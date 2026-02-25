@@ -78,12 +78,32 @@
     // 匯入圖示
     import { Map, Wallet, Plus, Trash2, Calendar, DollarSign, User, FileText, Loader2, Info, Edit2, Save, X, Clock, ExternalLink, RefreshCw, Train, Utensils, CreditCard, Check } from 'https://esm.sh/lucide-react@0.292.0?deps=react@18.2.0';
 
-    // --- Firebase 初始化 (全域) ---
-    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
-    const app = initializeApp(firebaseConfig);
-    const auth = getAuth(app);
-    const db = getFirestore(app);
-    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-trip-app-id';
+    // ==========================================
+    // ⚠️ 如果想要「不同支手機共同連線同步」⚠️
+    // 請去 Google Firebase 申請免費金鑰，貼在下面引號中：
+    // ==========================================
+    const myFirebaseConfig = {
+      apiKey: "AIzaSyBnSugZz8CK425uPvYW4o17Ydcc3kuPcvQ",
+      authDomain: "xiaoliuqiu-trip.firebaseapp.com",
+      projectId: "xiaoliuqiu-trip",
+      storageBucket: "xiaoliuqiu-trip.firebasestorage.app",
+      messagingSenderId: "342382018162",
+      appId: "1:342382018162:web:9bc261a44ffc7b842c8ceb",
+      measurementId: "G-40HJQ0SP4Q"
+    };
+
+    // --- Firebase 智慧初始化檢查 ---
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : myFirebaseConfig;
+    const hasFirebase = Boolean(firebaseConfig && firebaseConfig.apiKey); // 判斷是否開啟雲端模式
+
+    let app, auth, db;
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'xiaoliuqiu-trip-app';
+
+    if (hasFirebase) {
+      app = initializeApp(firebaseConfig);
+      auth = getAuth(app);
+      db = getFirestore(app);
+    }
 
     function App() {
       const [activeTab, setActiveTab] = useState('itinerary'); // 'itinerary' | 'expenses'
@@ -115,8 +135,13 @@
 
       const csvUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRfJp7-5tzRQ6YLFoyVFQUn8tzMG7shaFwYQnZqujmHk9H_FPI2m8h8j9-nytJC9KgQPRMhdLwwMjCn/pub?output=csv';
 
-      // 1. Firebase 認證設定
+      // 1. 登入設定
       useEffect(() => {
+        if (!hasFirebase) {
+          setUser({ uid: 'local_user_mode' }); // 單機模式虛擬帳號
+          return;
+        }
+
         const initAuth = async () => {
           try {
             if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
@@ -189,19 +214,55 @@
         return data;
       };
 
-      // 匯入 CSV 資料到 Firestore
+      // 更新與排序天數的共用函式
+      const updateGroupedItinerary = (data) => {
+        const grouped = data.reduce((acc, row) => {
+          const day = row.Day || '未分類';
+          if (!acc[day]) acc[day] = [];
+          acc[day].push(row);
+          return acc;
+        }, {});
+        setGroupedItinerary(grouped);
+        
+        setSelectedDay(prev => {
+          if (!prev && Object.keys(grouped).length > 0) {
+            const sortedDays = Object.keys(grouped).sort((a, b) => {
+              if (a.includes('備案')) return 1;
+              if (b.includes('備案')) return -1;
+              return a.localeCompare(b);
+            });
+            return sortedDays[0];
+          }
+          return prev;
+        });
+      };
+
+      // 同步 CSV 到雲端或本機
       const syncCSVToFirestore = async () => {
         if (!user) return;
         setSyncingCSV(true);
         try {
           const parsedData = await fetchAndParseCSV();
-          for (let i = 0; i < parsedData.length; i++) {
-            const row = parsedData[i];
-            const rawId = row.Id || `auto_${i}`; 
-            const safeId = String(rawId).replace(/[\/\\]/g, '_').substring(0, 50);
-            
-            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', safeId);
-            await setDoc(docRef, row);
+          if (hasFirebase) {
+            for (let i = 0; i < parsedData.length; i++) {
+              const row = parsedData[i];
+              const rawId = row.Id || `auto_${i}`; 
+              const safeId = String(rawId).replace(/[\/\\]/g, '_').substring(0, 50);
+              const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', safeId);
+              await setDoc(docRef, row);
+            }
+          } else {
+            // 單機模式直接存入記憶體與 LocalStorage
+            const formattedData = parsedData.map((row, i) => {
+              const rawId = row.Id || `auto_${i}`; 
+              const safeId = String(rawId).replace(/[\/\\]/g, '_').substring(0, 50);
+              return { ...row, docId: safeId };
+            });
+            formattedData.sort((a, b) => (parseInt(a.Id) || 0) - (parseInt(b.Id) || 0));
+            setItineraryData(formattedData);
+            localStorage.setItem('local_itinerary', JSON.stringify(formattedData));
+            updateGroupedItinerary(formattedData);
+            setLoadingItinerary(false);
           }
         } catch (error) {
           console.error("同步 CSV 失敗", error);
@@ -211,63 +272,65 @@
         }
       };
 
-      // 2. 載入資料 (Firestore即時同步)
+      // 2. 載入行程資料
       useEffect(() => {
         if (!user) return;
 
-        const itineraryRef = collection(db, 'artifacts', appId, 'public', 'data', 'itinerary');
-        const unsubItinerary = onSnapshot(itineraryRef, (snapshot) => {
-          if (snapshot.empty && !syncingCSV) {
-            syncCSVToFirestore();
-          } else {
-            const data = snapshot.docs.map(doc => ({ ...doc.data(), docId: doc.id }));
-            data.sort((a, b) => {
-              const idA = parseInt(a.Id) || 0;
-              const idB = parseInt(b.Id) || 0;
-              return idA - idB;
-            });
-
-            setItineraryData(data);
-
-            const grouped = data.reduce((acc, row) => {
-              const day = row.Day || '未分類';
-              if (!acc[day]) acc[day] = [];
-              acc[day].push(row);
-              return acc;
-            }, {});
-            
-            setGroupedItinerary(grouped);
-            
-            if (!selectedDay && Object.keys(grouped).length > 0) {
-              const sortedDays = Object.keys(grouped).sort((a, b) => {
-                if (a.includes('備案')) return 1;
-                if (b.includes('備案')) return -1;
-                return a.localeCompare(b);
-              });
-              setSelectedDay(sortedDays[0]);
+        if (hasFirebase) {
+          const itineraryRef = collection(db, 'artifacts', appId, 'public', 'data', 'itinerary');
+          const unsubItinerary = onSnapshot(itineraryRef, (snapshot) => {
+            if (snapshot.empty && !syncingCSV) {
+              syncCSVToFirestore();
+            } else {
+              const data = snapshot.docs.map(doc => ({ ...doc.data(), docId: doc.id }));
+              data.sort((a, b) => (parseInt(a.Id) || 0) - (parseInt(b.Id) || 0));
+              setItineraryData(data);
+              updateGroupedItinerary(data);
+              setLoadingItinerary(false);
             }
+          }, (error) => {
+            console.error("讀取行程資料失敗", error);
             setLoadingItinerary(false);
+          });
+          return () => unsubItinerary();
+        } else {
+          // 讀取單機模式資料
+          const localData = localStorage.getItem('local_itinerary');
+          if (localData) {
+            const parsed = JSON.parse(localData);
+            setItineraryData(parsed);
+            updateGroupedItinerary(parsed);
+            setLoadingItinerary(false);
+          } else {
+            syncCSVToFirestore();
           }
-        }, (error) => {
-          console.error("讀取行程資料失敗", error);
-          setLoadingItinerary(false);
-        });
+        }
+      }, [user]);
 
-        const expensesRef = collection(db, 'artifacts', appId, 'public', 'data', 'expenses');
-        const unsubExpenses = onSnapshot(expensesRef, (snapshot) => {
-          const expData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-          expData.sort((a, b) => b.timestamp - a.timestamp);
-          setExpenses(expData);
-          setLoadingExpenses(false);
-        }, (error) => {
-          console.error("讀取記帳資料失敗", error);
-          setLoadingExpenses(false);
-        });
+      // 3. 載入記帳資料
+      useEffect(() => {
+        if (!user) return;
 
-        return () => {
-          unsubItinerary();
-          unsubExpenses();
-        };
+        if (hasFirebase) {
+          const expensesRef = collection(db, 'artifacts', appId, 'public', 'data', 'expenses');
+          const unsubExpenses = onSnapshot(expensesRef, (snapshot) => {
+            const expData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            expData.sort((a, b) => b.timestamp - a.timestamp);
+            setExpenses(expData);
+            setLoadingExpenses(false);
+          }, (error) => {
+            console.error("讀取記帳資料失敗", error);
+            setLoadingExpenses(false);
+          });
+          return () => unsubExpenses();
+        } else {
+          // 讀取單機模式資料
+          const localExpenses = localStorage.getItem('local_expenses');
+          if (localExpenses) {
+            setExpenses(JSON.parse(localExpenses));
+          }
+          setLoadingExpenses(false);
+        }
       }, [user]);
 
       // --- 行程編輯功能 ---
@@ -284,11 +347,19 @@
       const handleSaveEdit = async () => {
         if (!editingId) return;
         try {
-          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', editingId);
           const dataToSave = { ...editForm };
           delete dataToSave.docId; 
           
-          await updateDoc(docRef, dataToSave);
+          if (hasFirebase) {
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', editingId);
+            await updateDoc(docRef, dataToSave);
+          } else {
+            // 儲存至單機模式
+            const updated = itineraryData.map(item => item.docId === editingId ? { ...item, ...dataToSave } : item);
+            setItineraryData(updated);
+            localStorage.setItem('local_itinerary', JSON.stringify(updated));
+            updateGroupedItinerary(updated);
+          }
           setEditingId(null);
         } catch (error) {
           console.error("更新行程失敗", error);
@@ -303,15 +374,26 @@
       const handleAddExpense = async (e) => {
         e.preventDefault();
         if (!expenseDesc || !expenseAmount) return;
+        
+        const newExp = {
+          description: expenseDesc,
+          amount: parseFloat(expenseAmount),
+          payer: expensePayer,
+          paymentMethod: expensePaymentMethod,
+          timestamp: Date.now(),
+          userId: user.uid
+        };
+
         try {
-          await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'expenses'), {
-            description: expenseDesc,
-            amount: parseFloat(expenseAmount),
-            payer: expensePayer,
-            paymentMethod: expensePaymentMethod,
-            timestamp: Date.now(),
-            userId: user.uid
-          });
+          if (hasFirebase) {
+            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'expenses'), newExp);
+          } else {
+            // 單機模式新增
+            newExp.id = Date.now().toString();
+            const updated = [newExp, ...expenses].sort((a, b) => b.timestamp - a.timestamp);
+            setExpenses(updated);
+            localStorage.setItem('local_expenses', JSON.stringify(updated));
+          }
           setExpenseDesc('');
           setExpenseAmount('');
           setExpensePayer('andy');
@@ -323,7 +405,14 @@
 
       const handleDeleteExpense = async (id) => {
         try {
-          await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id));
+          if (hasFirebase) {
+            await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'expenses', id));
+          } else {
+            // 單機模式刪除
+            const updated = expenses.filter(e => e.id !== id);
+            setExpenses(updated);
+            localStorage.setItem('local_expenses', JSON.stringify(updated));
+          }
           setConfirmDeleteId(null); 
         } catch (error) {
           console.error("刪除記帳失敗", error);
@@ -344,7 +433,6 @@
       const handleSaveEditExpense = async () => {
         if (!editingExpenseId) return;
         try {
-          const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'expenses', editingExpenseId);
           const dataToSave = { ...expenseEditForm };
           delete dataToSave.id; 
           
@@ -352,7 +440,15 @@
             dataToSave.amount = parseFloat(dataToSave.amount);
           }
           
-          await updateDoc(docRef, dataToSave);
+          if (hasFirebase) {
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'expenses', editingExpenseId);
+            await updateDoc(docRef, dataToSave);
+          } else {
+            // 單機模式編輯
+            const updated = expenses.map(e => e.id === editingExpenseId ? { ...e, ...dataToSave } : e);
+            setExpenses(updated);
+            localStorage.setItem('local_expenses', JSON.stringify(updated));
+          }
           setEditingExpenseId(null);
         } catch (error) {
           console.error("更新記帳失敗", error);
@@ -742,8 +838,8 @@
         <div className="min-h-screen bg-sky-50/50 font-custom text-slate-800 sm:py-8">
           <div className="max-w-md mx-auto h-[100dvh] sm:h-[850px] bg-sky-50 sm:bg-white sm:shadow-2xl sm:rounded-[3rem] sm:border-[8px] sm:border-slate-800 relative overflow-hidden flex flex-col">
             
-            <header className="bg-white/90 backdrop-blur-md px-6 pt-12 pb-5 shadow-sm z-20 sticky top-0 border-b border-sky-100">
-              <div className="flex items-center justify-between">
+            <header className="bg-white/90 backdrop-blur-md px-6 pt-10 pb-4 shadow-sm z-20 sticky top-0 border-b border-sky-100">
+              <div className="flex items-center justify-between mb-2">
                 <div>
                   <h1 className="text-2xl font-black text-slate-800 tracking-tight flex items-center">
                     🐢 旅程小幫手 🌊
@@ -755,6 +851,22 @@
                 <div className={`p-3 rounded-2xl shadow-sm ${activeTab === 'itinerary' ? 'bg-cyan-100 text-cyan-600' : 'bg-emerald-100 text-emerald-600'}`}>
                   {activeTab === 'itinerary' ? <Map className="w-6 h-6" /> : <Wallet className="w-6 h-6" />}
                 </div>
+              </div>
+
+              {/* 這裡顯示目前是單機還是雲端同步模式 */}
+              <div className="flex justify-start">
+                {hasFirebase ? (
+                  <span className="text-[10px] bg-emerald-50 text-emerald-600 px-2 py-1 rounded-full font-black border border-emerald-100 flex items-center shadow-sm">
+                    ☁️ 雲端同步中
+                  </span>
+                ) : (
+                  <button 
+                    onClick={() => alert('【目前為單機模式】\n\n因為沒有設定雲端資料庫，您的記帳資料將只會存放在這台手機的瀏覽器中。\n\n💡 若要讓旅伴也能一起同步記帳，請去免費申請 Google Firebase 金鑰，並將它貼入程式碼裡的 myFirebaseConfig 區塊！')} 
+                    className="text-[10px] bg-amber-50 text-amber-600 px-2 py-1 rounded-full font-black border border-amber-100 flex items-center shadow-sm hover:bg-amber-100 transition-colors"
+                  >
+                    📱 單機模式 (點擊說明)
+                  </button>
+                )}
               </div>
             </header>
 
